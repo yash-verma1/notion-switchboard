@@ -13,7 +13,7 @@
    server turns each variable into a workspace called `<name>`.
 4. Test offline with `uv run pytest` (a fake Notion client, no network).
 5. Poke it by hand with the MCP Inspector: `npx @modelcontextprotocol/inspector uv run --env-file .env notion-switchboard`.
-6. Connect Claude Desktop (see README).
+6. Connect Claude Desktop: `uv run python scripts/install_claude_desktop.py`, then quit and reopen Claude Desktop.
 
 ## Gotchas I hit (good blog material)
 

@@ -3,6 +3,8 @@ name = "notion-switchboard"
 version = "0.1.0"
 description = "One MCP server, many Notion workspaces."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Yash Verma", email = "yashv9119@gmail.com" }
 ]
