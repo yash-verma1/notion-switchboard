@@ -1,0 +1,25 @@
+[project]
+name = "notion-switchboard"
+version = "0.1.0"
+description = "One MCP server, many Notion workspaces."
+readme = "README.md"
+authors = [
+    { name = "Yash Verma", email = "yashv9119@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mcp[cli]>=2.3.0",
+    "notion-client>=3.1.0",
+]
+
+[project.scripts]
+notion-switchboard = "notion_switchboard:main"
+
+[build-system]
+requires = ["uv_build>=0.12.0,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
