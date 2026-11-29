@@ -18,6 +18,7 @@ from notion_switchboard.notion import (
     search_params,
     simplify_property,
     title_of,
+    to_notion_properties,
 )
 from notion_switchboard.server import MAX_WRITE_CHARS, build_server
 
@@ -25,6 +26,12 @@ ID = "421aa6dc94e4814a977ed444649be956"
 PARENT = "1111aaaa2222bbbb3333cccc4444dddd"
 DB = "5555eeee6666ffff7777000088889999"
 DS = "aaaabbbbccccddddeeeeffff00001111"
+ROW = "99990000aaaabbbbccccddddeeeeffff"
+SCHEMA = {
+    "Name": {"type": "title"}, "Status": {"type": "status"}, "Category": {"type": "select"},
+    "Tags": {"type": "multi_select"}, "Due": {"type": "date"}, "Done": {"type": "checkbox"},
+    "Created": {"type": "created_time"},
+}
 
 
 def not_found() -> APIResponseError:
@@ -60,6 +67,16 @@ class FakeRaw:
                 return {"object": "page_markdown", "id": p.split("/")[1], "markdown": "...", "truncated": False}
             case "POST", "pages":
                 return {"object": "page", "id": "new-page-id", "url": "https://notion.so/new-page-id"}
+            case "GET", p if p == f"pages/{ROW}":
+                return {"object": "page", "id": ROW, "parent": {"type": "data_source_id", "data_source_id": DS}}
+            case "GET", p if p == f"data_sources/{DS}":
+                return {"object": "data_source", "id": DS, "properties": SCHEMA}
+            case "GET", p if p == f"data_sources/{DB}":
+                raise not_found()
+            case "PATCH", p if p.startswith("pages/") and "/" not in p[6:]:
+                return {"object": "page", "id": p[6:]}
+            case "POST", p if p.endswith("/move"):
+                return {"object": "page", "id": p.split("/")[1]}
             case "POST", p if p == f"data_sources/{DB}/query":
                 raise not_found()  # a database ID, not a data-source ID
             case "GET", p if p == f"databases/{DB}":
@@ -87,7 +104,8 @@ class Harness:
 
 @pytest.fixture
 def h() -> Harness:
-    return Harness({"NOTION_TOKEN_PERSONAL": "a", "NOTION_TOKEN_PRODUCT": "b", "NOTION_WRITE_PRODUCT": "1"})
+    return Harness({"NOTION_TOKEN_PERSONAL": "a", "NOTION_TOKEN_PRODUCT": "b", "NOTION_WRITE_PRODUCT": "1",
+                 "NOTION_ALLOW_DESTRUCTIVE_PRODUCT": "1"})
 
 
 def text(result) -> str:
@@ -155,20 +173,24 @@ async def test_tool_list_and_read_only_annotations(h):
     async with Client(h.server) as c:
         tools = {t.name: t for t in (await c.list_tools()).tools}
     assert set(tools) == {"list_workspaces", "search", "fetch_page", "query_database",
-                          "append_to_page", "create_page", "copy_page"}
+                          "append_to_page", "create_page", "copy_page",
+                          "create_database_row", "update_page_properties",
+                          "move_page", "archive_page", "replace_page_content"}
     for name in ("list_workspaces", "search", "fetch_page", "query_database"):
         assert tools[name].annotations.read_only_hint is True
-    for name in ("append_to_page", "create_page", "copy_page"):
+    for name in ("append_to_page", "create_page", "copy_page", "create_database_row"):
         assert tools[name].annotations.read_only_hint is False
         assert tools[name].annotations.destructive_hint is False
+    for name in ("update_page_properties", "move_page", "archive_page", "replace_page_content"):
+        assert tools[name].annotations.destructive_hint is True
 
 
 @pytest.mark.anyio
 async def test_list_workspaces_reports_writability(h):
     async with Client(h.server) as c:
         r = await c.call_tool("list_workspaces", {})
-    assert r.structured_content["result"] == [{"name": "personal", "writable": False},
-                                              {"name": "product", "writable": True}]
+    assert r.structured_content["result"] == [{"name": "personal", "writable": False, "destructive": False},
+                                              {"name": "product", "writable": True, "destructive": True}]
 
 
 @pytest.mark.anyio
@@ -285,3 +307,138 @@ async def test_network_failure_is_a_readable_error():
     async with Client(off.server) as c:
         r = await c.call_tool("search", {"workspace": "product"})
     assert r.is_error and "Couldn't reach Notion" in text(r)
+
+
+# ---- row, property, move, archive, replace ---------------------------------------------
+
+def test_to_notion_properties_converts_plain_values_by_schema():
+    out = to_notion_properties(SCHEMA, {"Name": "Doc", "Status": "Draft", "Category": "Docs",
+                                        "Tags": ["a", "b"], "Due": "2026-12-01", "Done": True})
+    assert out == {
+        "Name": {"title": [{"text": {"content": "Doc"}}]},
+        "Status": {"status": {"name": "Draft"}},
+        "Category": {"select": {"name": "Docs"}},
+        "Tags": {"multi_select": [{"name": "a"}, {"name": "b"}]},
+        "Due": {"date": {"start": "2026-12-01"}},
+        "Done": {"checkbox": True},
+    }
+    assert to_notion_properties(SCHEMA, {"Category": None}) == {"Category": {"select": None}}
+    raw = {"select": {"name": "X", "color": "red"}}
+    assert to_notion_properties(SCHEMA, {"Category": raw}) == {"Category": raw}
+
+
+@pytest.mark.parametrize("values,message", [({"Nope": 1}, "Unknown property 'Nope'. Available:"),
+                                            ({"Created": "x"}, "read-only")])
+def test_to_notion_properties_errors(values, message):
+    with pytest.raises(ValueError, match=message):
+        to_notion_properties(SCHEMA, values)
+
+
+@pytest.mark.anyio
+async def test_create_database_row_resolves_data_source_and_sends_properties(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("create_database_row", {
+            "workspace": "product", "database_id": DB, "markdown": "# Hello",
+            "properties": {"Name": "Setup guide", "Status": "Draft"}})
+    assert not r.is_error, text(r)
+    assert r.structured_content["url"] == "https://notion.so/new-page-id"
+    body = h.calls("product", "POST")[-1]["body"]
+    assert body["parent"] == {"type": "data_source_id", "data_source_id": DS}
+    assert body["properties"]["Status"] == {"status": {"name": "Draft"}}
+    assert body["markdown"] == "# Hello" and body["markdown_version"] == "v2"
+
+
+@pytest.mark.anyio
+async def test_create_database_row_bad_property_sends_nothing(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("create_database_row", {"workspace": "product", "database_id": DS,
+                                                       "properties": {"Nope": "x"}})
+    assert r.is_error and "Unknown property 'Nope'" in text(r)
+    assert not h.calls("product", "POST")
+
+
+@pytest.mark.anyio
+async def test_update_page_properties_reads_schema_then_patches(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("update_page_properties", {"workspace": "product", "page_id": ROW,
+                                                          "properties": {"Status": "Done"}})
+    assert not r.is_error, text(r)
+    call = h.calls("product", "PATCH")[0]
+    assert call["path"] == f"pages/{ROW}"
+    assert call["body"] == {"properties": {"Status": {"status": {"name": "Done"}}}}
+
+
+@pytest.mark.anyio
+async def test_update_page_properties_refuses_non_row(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("update_page_properties", {"workspace": "product", "page_id": ID,
+                                                          "properties": {"Status": "Done"}})
+    assert r.is_error and "not a database row" in text(r)
+    assert not h.calls("product", "PATCH")
+
+
+@pytest.mark.anyio
+async def test_move_page_to_page_and_to_database(h):
+    async with Client(h.server) as c:
+        a = await c.call_tool("move_page", {"workspace": "product", "page_id": ID, "new_parent_id": PARENT})
+        b = await c.call_tool("move_page", {"workspace": "product", "page_id": ID,
+                                             "new_parent_id": DB, "parent_type": "database"})
+    assert not a.is_error and not b.is_error, text(a) + text(b)
+    moves = [x for x in h.calls("product", "POST") if x["path"].endswith("/move")]
+    assert moves[0]["path"] == f"pages/{ID}/move"
+    assert moves[0]["body"] == {"parent": {"type": "page_id", "page_id": PARENT}}
+    assert moves[1]["body"] == {"parent": {"type": "data_source_id", "data_source_id": DS}}
+
+
+@pytest.mark.anyio
+async def test_archive_page_sends_in_trash(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("archive_page", {"workspace": "product", "page_id": ID})
+    assert not r.is_error, text(r)
+    call = h.calls("product", "PATCH")[0]
+    assert (call["path"], call["body"]) == (f"pages/{ID}", {"in_trash": True})
+
+
+@pytest.mark.anyio
+async def test_replace_page_content_body_and_child_page_default(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("replace_page_content", {"workspace": "product", "page_id": ID, "markdown": "# New"})
+    assert not r.is_error, text(r)
+    assert h.calls("product", "PATCH")[0]["body"] == {
+        "type": "replace_content",
+        "replace_content": {"new_str": "# New", "allow_deleting_content": False},
+        "markdown_version": "v2"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool,args", [
+    ("move_page", {"page_id": ID, "new_parent_id": PARENT}),
+    ("archive_page", {"page_id": ID}),
+    ("replace_page_content", {"page_id": ID, "markdown": "x"}),
+])
+async def test_destructive_tools_need_second_flag(tool, args):
+    hh = Harness({"NOTION_TOKEN_PRODUCT": "t", "NOTION_WRITE_PRODUCT": "1"})  # writable, not destructive
+    async with Client(hh.server) as c:
+        r = await c.call_tool(tool, {"workspace": "product", **args})
+    assert r.is_error and "NOTION_ALLOW_DESTRUCTIVE_PRODUCT=1" in text(r)
+    assert not hh.calls("product")
+
+
+@pytest.mark.anyio
+async def test_destructive_flag_alone_does_not_enable_writes():
+    hh = Harness({"NOTION_TOKEN_PRODUCT": "t", "NOTION_ALLOW_DESTRUCTIVE_PRODUCT": "1"})
+    async with Client(hh.server) as c:
+        r = await c.call_tool("archive_page", {"workspace": "product", "page_id": ID})
+    assert r.is_error and "Writes are disabled" in text(r)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool,args", [
+    ("create_database_row", {"database_id": DS, "properties": {"Name": "x"}}),
+    ("update_page_properties", {"page_id": ROW, "properties": {"Status": "Done"}}),
+])
+async def test_new_property_writes_refused_on_read_only_workspace(h, tool, args):
+    async with Client(h.server) as c:
+        r = await c.call_tool(tool, {"workspace": "personal", **args})
+    assert r.is_error and "Writes are disabled for workspace 'personal'" in text(r)
+    assert "personal" not in h.raw or not h.calls("personal")

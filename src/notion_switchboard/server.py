@@ -1,11 +1,14 @@
 """The MCP server. Every tool takes a `workspace` argument.
 
 Read tools:  list_workspaces, search, fetch_page, query_database
-Write tools: append_to_page, create_page, copy_page
+Write tools: append_to_page, create_page, copy_page, create_database_row,
+             update_page_properties
+Destructive tools: move_page, archive_page, replace_page_content
 
 Guardrails for writes:
   - OFF by default; enabled per workspace with NOTION_WRITE_<NAME>=1
-  - additive only (append/create); nothing here deletes or overwrites content
+  - destructive tools also need NOTION_ALLOW_DESTRUCTIVE_<NAME>=1
+  - archive_page moves to trash (restorable in Notion), it never hard-deletes
   - size cap on content Claude can write in one call
   - every write returns the URL of what changed, so a human can check it
 """
@@ -21,9 +24,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from notion_client.errors import APIResponseError, RequestTimeoutError
 
-from .config import WRITE_PREFIX
+from .config import DESTRUCTIVE_PREFIX, WRITE_PREFIX
 from .notion import (
+    AmbiguousDatabaseError,
     NotionGateway,
+    PropertyValueError,
     Switchboard,
     UnknownWorkspaceError,
     normalize_page_id,
@@ -31,6 +36,7 @@ from .notion import (
     summarize,
     summarize_row,
     title_of,
+    to_notion_properties,
 )
 
 log = logging.getLogger("notion_switchboard")
@@ -41,9 +47,10 @@ INSTRUCTIONS = """\
 Gives access to several Notion workspaces through one connector.
 Call list_workspaces first, then pass one of its names as `workspace` to every
 other tool. IDs belong to one workspace: use an ID only with the workspace you
-found it in. Write tools work only on workspaces marked writable, and only add
-content (they never delete or overwrite). After any write, give the user the
-returned URL."""
+found it in. Write tools work only on workspaces marked writable. Tools that
+move, archive or replace content also need `destructive` to be true for that
+workspace. Before you use one, tell the user what will change. After any write,
+give the user the returned URL."""
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 # Additive writes: they change things (not read-only) but never destroy existing
@@ -51,11 +58,16 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 ADDITIVE_WRITE = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
 )
+# Overwrites or removes existing content. Repeating the same call changes nothing more.
+DESTRUCTIVE_WRITE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True
+)
 
 
 class WorkspaceInfo(TypedDict):
     name: str
     writable: bool
+    destructive: bool
 
 
 class SearchHit(TypedDict):
@@ -111,17 +123,31 @@ def _writable_client(board: Switchboard, workspace: str) -> NotionGateway:
     return client
 
 
+def _destructive_client(board: Switchboard, workspace: str) -> NotionGateway:
+    client = _writable_client(board, workspace)
+    ws = board.workspace(workspace)
+    if not ws.destructive:
+        raise ToolError(
+            f"Destructive writes are disabled for workspace '{ws.name}'. This is deliberate: the "
+            f"user must set {DESTRUCTIVE_PREFIX}{ws.name.upper()}=1 in .env and restart the "
+            "server. Do not retry; tell the user."
+        )
+    return client
+
+
 def _check_size(markdown: str) -> None:
     if len(markdown) > MAX_WRITE_CHARS:
         raise ToolError(
             f"Content is {len(markdown):,} characters; the limit per call is {MAX_WRITE_CHARS:,}. "
-            "Split it into several append_to_page calls."
+            "Split it into several calls (append_to_page adds more after the first)."
         )
 
 
 def _notion_error(exc: Exception, workspace: str) -> ToolError:
     if isinstance(exc, ToolError):
         return exc
+    if isinstance(exc, (AmbiguousDatabaseError, PropertyValueError)):
+        return ToolError(str(exc))
     if isinstance(exc, APIResponseError):
         if exc.code == "object_not_found":
             return ToolError(
@@ -165,11 +191,15 @@ def build_server(board: Switchboard) -> MCPServer:
 
     @mcp.tool(annotations=READ_ONLY)
     def list_workspaces() -> list[WorkspaceInfo]:
-        """List the Notion workspaces this server can reach, and whether each allows writes.
+        """List the Notion workspaces this server can reach, and whether each allows writes
+        (`writable`) and destructive writes (`destructive`: move, archive, replace content).
 
         Call this first. Pass a returned `name` as the `workspace` argument to the other tools.
         """
-        return [{"name": n, "writable": board.workspace(n).writable} for n in board.names]
+        return [
+            {"name": n, "writable": board.workspace(n).writable, "destructive": board.workspace(n).destructive}
+            for n in board.names
+        ]
 
     @mcp.tool(annotations=READ_ONLY)
     async def search(workspace: str, query: str = "", limit: int = 10) -> list[SearchHit]:
@@ -332,5 +362,150 @@ def build_server(board: Switchboard) -> MCPServer:
             "url": page.get("url") or page_url(page.get("id", "")),
             "warnings": _content_warnings(md),
         }
+
+    @mcp.tool(annotations=ADDITIVE_WRITE)
+    async def create_database_row(
+        workspace: str,
+        database_id: str,
+        properties: dict[str, Any],
+        markdown: str = "",
+    ) -> WriteResult:
+        """Add a row (a page) to a database, with property values and optional page content.
+
+        Only works if list_workspaces shows the workspace as writable.
+
+        Args:
+            workspace: The workspace the database lives in.
+            database_id: Database or data-source ID/URL.
+            properties: Property name -> plain value, e.g.
+                {"Name": "Setup guide", "Status": "Draft", "Category": "Docs",
+                 "Tags": ["a", "b"], "Due": "2026-12-01"}.
+                Names must match the database. Use query_database first to see them.
+                The title property is required for a useful row.
+            markdown: Optional page body.
+        """
+        client = _writable_client(board, workspace)
+        _check_size(markdown)
+        try:
+            source = await client.data_source(normalize_page_id(database_id))
+            props = to_notion_properties(source.get("properties") or {}, properties)
+            page = await client.create_row(source["id"], props, markdown)
+        except Exception as exc:
+            raise _notion_error(exc, workspace) from exc
+        log.info("create_database_row workspace=%s source=%s id=%s", workspace, source["id"], page.get("id"))
+        return {
+            "workspace": board.workspace(workspace).name,
+            "page_id": page.get("id", ""),
+            "url": page.get("url") or page_url(page.get("id", "")),
+        }
+
+    @mcp.tool(annotations=DESTRUCTIVE_WRITE)
+    async def update_page_properties(workspace: str, page_id: str, properties: dict[str, Any]) -> WriteResult:
+        """Set property values on a database row, such as Status, Category, Owner or Priority.
+
+        Overwrites the old value of each property you name; other properties are kept.
+        Pass null to clear a value. Only works if the workspace is writable.
+
+        Args:
+            workspace: The workspace the page lives in.
+            page_id: Page ID or URL of a database row.
+            properties: Property name -> plain value, e.g. {"Status": "Done", "Priority": "High"}.
+                For multi_select, people and relation, the list replaces the old list.
+        """
+        client = _writable_client(board, workspace)
+        pid = normalize_page_id(page_id)
+        try:
+            page = await client.page(pid)
+            source_id = (page.get("parent") or {}).get("data_source_id")
+            if not source_id:
+                raise ToolError("This page is not a database row, so it has no properties to update.")
+            source = await client.data_source(source_id)
+            props = to_notion_properties(source.get("properties") or {}, properties)
+            await client.update_properties(pid, props)
+        except Exception as exc:
+            raise _notion_error(exc, workspace) from exc
+        log.info("update_page_properties workspace=%s page=%s keys=%s", workspace, pid, sorted(properties))
+        return {"workspace": board.workspace(workspace).name, "page_id": pid, "url": page_url(pid)}
+
+    # ---- destructive writes (need a second flag) ----
+
+    @mcp.tool(annotations=DESTRUCTIVE_WRITE)
+    async def move_page(
+        workspace: str,
+        page_id: str,
+        new_parent_id: str,
+        parent_type: Literal["page", "database"] = "page",
+    ) -> WriteResult:
+        """Move a page under another page, or into a database, in the same workspace.
+
+        Needs the workspace to allow destructive writes (see list_workspaces).
+
+        Args:
+            workspace: The workspace both pages live in.
+            page_id: Page ID or URL to move.
+            new_parent_id: ID or URL of the new parent page or database.
+            parent_type: "page" (default) or "database".
+        """
+        client = _destructive_client(board, workspace)
+        pid = normalize_page_id(page_id)
+        parent_id = normalize_page_id(new_parent_id)
+        try:
+            if parent_type == "database":
+                source = await client.data_source(parent_id)
+                parent = {"type": "data_source_id", "data_source_id": source["id"]}
+            else:
+                parent = {"type": "page_id", "page_id": parent_id}
+            await client.move_page(pid, parent)
+        except Exception as exc:
+            raise _notion_error(exc, workspace) from exc
+        log.info("move_page workspace=%s page=%s -> %s:%s", workspace, pid, parent_type, parent_id)
+        return {"workspace": board.workspace(workspace).name, "page_id": pid, "url": page_url(pid)}
+
+    @mcp.tool(annotations=DESTRUCTIVE_WRITE)
+    async def archive_page(workspace: str, page_id: str) -> WriteResult:
+        """Move a page to Notion's trash. The user can restore it from Trash in Notion.
+
+        Needs the workspace to allow destructive writes (see list_workspaces).
+        Confirm with the user which page you are about to archive.
+
+        Args:
+            workspace: The workspace the page lives in.
+            page_id: Page ID or URL.
+        """
+        client = _destructive_client(board, workspace)
+        pid = normalize_page_id(page_id)
+        try:
+            await client.trash_page(pid)
+        except Exception as exc:
+            raise _notion_error(exc, workspace) from exc
+        log.info("archive_page workspace=%s page=%s", workspace, pid)
+        return {"workspace": board.workspace(workspace).name, "page_id": pid, "url": page_url(pid)}
+
+    @mcp.tool(annotations=DESTRUCTIVE_WRITE)
+    async def replace_page_content(
+        workspace: str, page_id: str, markdown: str, allow_deleting_child_pages: bool = False
+    ) -> WriteResult:
+        """Replace the whole body of a page with new Markdown. The old body is lost.
+
+        Needs the workspace to allow destructive writes (see list_workspaces).
+        Read the page with fetch_page first, so you keep what should stay. By default
+        Notion refuses if the replacement would delete child pages or databases.
+
+        Args:
+            workspace: The workspace the page lives in.
+            page_id: Page ID or URL.
+            markdown: The new full content of the page.
+            allow_deleting_child_pages: Set true only if the user agreed to delete child
+                pages and databases that the new content leaves out.
+        """
+        client = _destructive_client(board, workspace)
+        _check_size(markdown)
+        pid = normalize_page_id(page_id)
+        try:
+            await client.replace_markdown(pid, markdown, allow_deleting_child_pages)
+        except Exception as exc:
+            raise _notion_error(exc, workspace) from exc
+        log.info("replace_page_content workspace=%s page=%s chars=%d", workspace, pid, len(markdown))
+        return {"workspace": board.workspace(workspace).name, "page_id": pid, "url": page_url(pid)}
 
     return mcp

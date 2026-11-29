@@ -82,6 +82,55 @@ class NotionGateway:
         }
         return await self._req("PATCH", f"pages/{page_id}/markdown", body=body)
 
+    async def data_source(self, database_id: str) -> dict[str, Any]:
+        """Return the data source (with its property schema) for a data-source ID or a database ID."""
+        try:
+            return await self._req("GET", f"data_sources/{database_id}")
+        except APIResponseError as exc:
+            if exc.code != "object_not_found":
+                raise
+            not_found = exc
+        try:
+            db = await self._req("GET", f"databases/{database_id}")
+        except APIResponseError as exc:
+            raise not_found from exc
+        sources = db.get("data_sources") or []
+        if not sources:
+            raise not_found
+        if len(sources) > 1:
+            names = ", ".join(f"{s.get('name')} ({s['id']})" for s in sources)
+            raise AmbiguousDatabaseError(f"This database has several data sources: {names}. Pass one data-source ID.")
+        return await self._req("GET", f"data_sources/{sources[0]['id']}")
+
+    async def create_row(
+        self, data_source_id: str, properties: dict[str, Any], markdown: str
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "parent": {"type": "data_source_id", "data_source_id": data_source_id},
+            "properties": properties,
+        }
+        if markdown.strip():
+            body["markdown"] = markdown
+            body["markdown_version"] = MARKDOWN_VERSION
+        return await self._req("POST", "pages", body=body)
+
+    async def update_properties(self, page_id: str, properties: dict[str, Any]) -> dict[str, Any]:
+        return await self._req("PATCH", f"pages/{page_id}", body={"properties": properties})
+
+    async def move_page(self, page_id: str, parent: dict[str, Any]) -> dict[str, Any]:
+        return await self._req("POST", f"pages/{page_id}/move", body={"parent": parent})
+
+    async def trash_page(self, page_id: str) -> dict[str, Any]:
+        return await self._req("PATCH", f"pages/{page_id}", body={"in_trash": True})
+
+    async def replace_markdown(self, page_id: str, markdown: str, allow_deleting_children: bool) -> dict[str, Any]:
+        body = {
+            "type": "replace_content",
+            "replace_content": {"new_str": markdown, "allow_deleting_content": allow_deleting_children},
+            "markdown_version": MARKDOWN_VERSION,
+        }
+        return await self._req("PATCH", f"pages/{page_id}/markdown", body=body)
+
     async def create_page(self, parent_page_id: str, title: str, markdown: str) -> dict[str, Any]:
         body: dict[str, Any] = {
             "parent": {"type": "page_id", "page_id": parent_page_id},
@@ -101,6 +150,14 @@ def default_client_factory(ws: Workspace) -> NotionGateway:
 
 
 class UnknownWorkspaceError(KeyError):
+    pass
+
+
+class AmbiguousDatabaseError(ValueError):
+    pass
+
+
+class PropertyValueError(ValueError):
     pass
 
 
@@ -235,3 +292,65 @@ def normalize_page_id(value: str) -> str:
 
 def page_url(page_id: str) -> str:
     return f"https://www.notion.so/{normalize_page_id(page_id)}"
+
+
+_READ_ONLY_TYPES = {"formula", "rollup", "unique_id", "created_time", "created_by",
+                    "last_edited_time", "last_edited_by", "button", "verification"}
+
+
+def _rich(text: str) -> list[dict[str, Any]]:
+    return [{"text": {"content": text}}]
+
+
+def _names(value: Any) -> list[str]:
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else [str(v) for v in value]
+
+
+def _convert_value(name: str, ptype: str, value: Any) -> dict[str, Any]:
+    match ptype:
+        case "title" | "rich_text":
+            return {ptype: _rich(str(value)) if value not in (None, "") else []}
+        case "number":
+            return {"number": value}
+        case "checkbox":
+            return {"checkbox": bool(value)}
+        case "url" | "email" | "phone_number":
+            return {ptype: value}
+        case "select" | "status":
+            return {ptype: {"name": str(value)} if value not in (None, "") else None}
+        case "multi_select":
+            return {"multi_select": [{"name": n} for n in _names(value)]}
+        case "date":
+            if value in (None, ""):
+                return {"date": None}
+            if isinstance(value, dict):
+                return {"date": value}
+            return {"date": {"start": str(value)}}
+        case "people" | "relation":
+            return {ptype: [{"id": normalize_page_id(n) if ptype == "relation" else n} for n in _names(value)]}
+    raise PropertyValueError(f"Property '{name}' has type '{ptype}', which this server can't set.")
+
+
+def to_notion_properties(schema: dict[str, Any], values: dict[str, Any]) -> dict[str, Any]:
+    """Turn plain values ({"Status": "Draft", "Tags": ["a"]}) into Notion property objects.
+
+    `schema` is a data source's `properties` map. A value that is already a Notion
+    property object (a dict holding the type's own key) is passed through unchanged.
+    """
+    out: dict[str, Any] = {}
+    for name, value in values.items():
+        prop = schema.get(name)
+        if prop is None:
+            raise PropertyValueError(
+                f"Unknown property '{name}'. Available: {', '.join(sorted(schema)) or 'none'}."
+            )
+        ptype = prop.get("type", "")
+        if ptype in _READ_ONLY_TYPES:
+            raise PropertyValueError(f"Property '{name}' ({ptype}) is read-only.")
+        if isinstance(value, dict) and ptype in value:
+            out[name] = value
+        else:
+            out[name] = _convert_value(name, ptype, value)
+    return out

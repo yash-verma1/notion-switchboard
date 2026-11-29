@@ -55,6 +55,7 @@
 ## Next
 
 - ~~Write tools~~ done: `append_to_page`, `create_page`, `copy_page`, opt-in per workspace
-- Destructive tools (`replace_page_content`, `move_page`) behind a second, stronger flag
+- ~~Destructive tools~~ done: `move_page`, `archive_page`, `replace_page_content` behind
+  `NOTION_ALLOW_DESTRUCTIVE_<NAME>=1`. Also `create_database_row`, `update_page_properties`.
 - Streamable HTTP + Docker + OAuth for a remote version on my VPS
 - Publish: PyPI package, README demo, post
