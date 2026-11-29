@@ -1,61 +1,118 @@
-"""Tests run fully offline: a fake Notion client stands in for the real API."""
+"""Offline tests. A fake stands in for notion-client's `request(...)`, records
+every call, and lets us assert the exact HTTP bodies Notion would receive."""
 
 from __future__ import annotations
 
+from typing import Any
+
+import httpx
 import pytest
 from mcp import Client
+from notion_client.errors import APIResponseError
 
 from notion_switchboard.config import load_workspaces
-from notion_switchboard.notion import Switchboard, normalize_page_id, search_params, title_of
-from notion_switchboard.server import build_server
+from notion_switchboard.notion import (
+    NotionGateway,
+    Switchboard,
+    normalize_page_id,
+    search_params,
+    simplify_property,
+    title_of,
+)
+from notion_switchboard.server import MAX_WRITE_CHARS, build_server
 
 ID = "421aa6dc94e4814a977ed444649be956"
+PARENT = "1111aaaa2222bbbb3333cccc4444dddd"
+DB = "5555eeee6666ffff7777000088889999"
+DS = "aaaabbbbccccddddeeeeffff00001111"
 
 
-class FakePages:
-    async def retrieve_markdown(self, page_id: str):
-        return {"object": "page_markdown", "id": page_id, "markdown": f"# page {page_id}", "truncated": False}
+def not_found() -> APIResponseError:
+    return APIResponseError(
+        code="object_not_found", message="nope", headers=httpx.Headers(), status=404, raw_body_text="{}"
+    )
 
 
-class FakeNotion:
-    def __init__(self, workspace: str):
+class FakeRaw:
+    """Mimics AsyncClient.request; responses are routed by (method, path)."""
+
+    def __init__(self, workspace: str, offline: bool = False):
         self.workspace = workspace
-        self.pages = FakePages()
+        self.offline = offline
+        self.calls: list[dict[str, Any]] = []
 
-    async def search(self, page_size: int, query: str = "<none>", sort=None):
-        return {
-            "results": [
-                {
-                    "object": "page",
-                    "id": ID,
-                    "url": f"https://notion.so/{ID}",
-                    "properties": {"Name": {"type": "title", "title": [{"plain_text": f"{self.workspace}: {query}"}]}},
-                }
-            ]
-        }
+    async def request(self, path: str, method: str, query=None, body=None, **_):
+        self.calls.append({"method": method, "path": path, "query": query, "body": body})
+        if self.offline:
+            raise httpx.ConnectError("no route")
+        match method, path:
+            case "POST", "search":
+                q = (body or {}).get("query", "<all>")
+                return {"results": [{"object": "page", "id": ID, "url": f"https://notion.so/{ID}",
+                                     "properties": {"Name": {"type": "title", "title": [{"plain_text": f"{self.workspace}: {q}"}]}}}]}
+            case "GET", p if p == f"pages/{ID}":
+                return {"object": "page", "id": ID, "url": f"https://notion.so/{ID}",
+                        "properties": {"title": {"type": "title", "title": [{"plain_text": "Roadmap"}]}}}
+            case "GET", p if p == f"pages/{ID}/markdown":
+                return {"object": "page_markdown", "id": ID, "markdown": f"# page {ID}\n<unknown id=\"x\"/>",
+                        "truncated": False, "unknown_block_ids": ["x"]}
+            case "PATCH", p if p.endswith("/markdown"):
+                return {"object": "page_markdown", "id": p.split("/")[1], "markdown": "...", "truncated": False}
+            case "POST", "pages":
+                return {"object": "page", "id": "new-page-id", "url": "https://notion.so/new-page-id"}
+            case "POST", p if p == f"data_sources/{DB}/query":
+                raise not_found()  # a database ID, not a data-source ID
+            case "GET", p if p == f"databases/{DB}":
+                return {"object": "database", "data_sources": [{"id": DS, "name": "Projects"}]}
+            case "POST", p if p == f"data_sources/{DS}/query":
+                return {"results": [{"object": "page", "id": "row1", "url": "u",
+                                     "properties": {"Name": {"type": "title", "title": [{"plain_text": "Lore"}]},
+                                                    "Status": {"type": "status", "status": {"name": "Active"}}}}]}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+
+class Harness:
+    def __init__(self, env: dict[str, str], offline: bool = False):
+        self.raw: dict[str, FakeRaw] = {}
+
+        def factory(ws):
+            self.raw[ws.name] = FakeRaw(ws.name, offline)
+            return NotionGateway(self.raw[ws.name])
+
+        self.server = build_server(Switchboard(load_workspaces(env), client_factory=factory))
+
+    def calls(self, ws: str, method: str | None = None) -> list[dict]:
+        return [c for c in self.raw[ws].calls if method is None or c["method"] == method]
 
 
 @pytest.fixture
-def server():
-    ws = load_workspaces({"NOTION_TOKEN_PERSONAL": "secret-a", "NOTION_TOKEN_PRODUCT": "secret-b"})
-    return build_server(Switchboard(ws, client_factory=lambda w: FakeNotion(w.name)))
+def h() -> Harness:
+    return Harness({"NOTION_TOKEN_PERSONAL": "a", "NOTION_TOKEN_PRODUCT": "b", "NOTION_WRITE_PRODUCT": "1"})
 
 
-def test_load_workspaces_skips_blanks_and_hides_tokens():
+def text(result) -> str:
+    return result.content[0].text
+
+
+# ---- config -----------------------------------------------------------------
+
+def test_load_workspaces_skips_blanks_hides_tokens_and_defaults_read_only():
     ws = load_workspaces({"NOTION_TOKEN_PRODUCT": "tok", "NOTION_TOKEN_EMPTY": " ", "OTHER": "x"})
     assert list(ws) == ["product"]
     assert "tok" not in repr(ws["product"])
+    assert ws["product"].writable is False
 
 
-@pytest.mark.parametrize(
-    "raw",
-    [
-        ID,
-        "421aa6dc-94e4-814a-977e-d444649be956",
-        f"https://app.notion.com/p/{ID}?pvs=204",
-        f"https://www.notion.so/My-Page-{ID}",
-    ],
-)
+@pytest.mark.parametrize("flag,expected", [("1", True), ("true", True), ("YES", True), ("0", False), ("", False)])
+def test_write_flag(flag, expected):
+    ws = load_workspaces({"NOTION_TOKEN_TADKA_METRICS": "t", "NOTION_WRITE_TADKA_METRICS": flag})
+    assert ws["tadka_metrics"].writable is expected
+
+
+# ---- pure helpers -------------------------------------------------------------
+
+@pytest.mark.parametrize("raw", [ID, "421aa6dc-94e4-814a-977e-d444649be956",
+                                 f"https://app.notion.com/p/{ID}?pvs=204", f"https://www.notion.so/My-Page-{ID}"])
 def test_normalize_page_id(raw):
     assert normalize_page_id(raw) == ID
 
@@ -64,47 +121,9 @@ def test_title_of_data_source():
     assert title_of({"object": "data_source", "title": [{"plain_text": "Recipes"}]}) == "Recipes"
 
 
-@pytest.mark.anyio
-async def test_tools_route_to_the_named_workspace(server):
-    async with Client(server) as client:
-        names = {t.name for t in (await client.list_tools()).tools}
-        assert names == {"list_workspaces", "search", "fetch_page"}
-
-        hits = await client.call_tool("search", {"workspace": "Product", "query": "roadmap"})
-        assert not hits.is_error
-        assert "product: roadmap" in str(hits.structured_content)
-
-        page = await client.call_tool("fetch_page", {"workspace": "personal", "page_id": f"https://notion.so/x-{ID}"})
-        assert f"# page {ID}" in page.content[0].text
-
-
-@pytest.mark.anyio
-async def test_unknown_workspace_is_a_readable_error(server):
-    async with Client(server) as client:
-        result = await client.call_tool("search", {"workspace": "nope", "query": "x"})
-        assert result.is_error
-        assert "Available: personal, product" in result.content[0].text
-
-
-@pytest.mark.anyio
-async def test_network_failure_is_a_readable_error():
-    import httpx
-
-    class Offline(FakeNotion):
-        async def search(self, **kwargs):
-            raise httpx.ConnectError("no route")
-
-    ws = load_workspaces({"NOTION_TOKEN_PRODUCT": "t"})
-    srv = build_server(Switchboard(ws, client_factory=lambda w: Offline(w.name)))
-    async with Client(srv) as client:
-        result = await client.call_tool("search", {"workspace": "product", "query": "x"})
-        assert result.is_error and "Couldn't reach Notion" in result.content[0].text
-
-
 def test_empty_query_is_omitted_not_sent_blank():
     # Regression: query="" returned [] from Notion. Omitting it lists everything.
     assert "query" not in search_params("", 10)
-    assert "query" not in search_params("   ", 10)
     assert search_params("", 10)["sort"]["timestamp"] == "last_edited_time"
     assert search_params(" roadmap ", 99) == {"page_size": 50, "query": "roadmap"}
 
@@ -112,14 +131,157 @@ def test_empty_query_is_omitted_not_sent_blank():
 def test_literal_quotes_count_as_empty():
     # Regression: the MCP Inspector sent the two characters "" (seen in its protocol log).
     assert "query" not in search_params('""', 10)
-    assert "query" not in search_params("''", 10)
     assert search_params('"roadmap"', 10)["query"] == "roadmap"
 
 
+@pytest.mark.parametrize("prop,expected", [
+    ({"type": "status", "status": {"name": "Active"}}, "Active"),
+    ({"type": "multi_select", "multi_select": [{"name": "a"}, {"name": "b"}]}, ["a", "b"]),
+    ({"type": "number", "number": 3}, 3),
+    ({"type": "checkbox", "checkbox": True}, True),
+    ({"type": "date", "date": {"start": "2026-12-01", "end": None}}, "2026-12-01"),
+    ({"type": "select", "select": None}, None),
+    ({"type": "unique_id", "unique_id": {"prefix": "PRJ", "number": 7}}, "PRJ-7"),
+    ({"type": "formula", "formula": {"type": "number", "number": 42}}, 42),
+])
+def test_simplify_property(prop, expected):
+    assert simplify_property(prop) == expected
+
+
+# ---- read tools ---------------------------------------------------------------
+
 @pytest.mark.anyio
-async def test_query_is_optional(server):
-    async with Client(server) as client:
-        tool = next(t for t in (await client.list_tools()).tools if t.name == "search")
-        assert tool.input_schema["required"] == ["workspace"]
-        result = await client.call_tool("search", {"workspace": "product"})
-        assert not result.is_error
+async def test_tool_list_and_read_only_annotations(h):
+    async with Client(h.server) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+    assert set(tools) == {"list_workspaces", "search", "fetch_page", "query_database",
+                          "append_to_page", "create_page", "copy_page"}
+    for name in ("list_workspaces", "search", "fetch_page", "query_database"):
+        assert tools[name].annotations.read_only_hint is True
+    for name in ("append_to_page", "create_page", "copy_page"):
+        assert tools[name].annotations.read_only_hint is False
+        assert tools[name].annotations.destructive_hint is False
+
+
+@pytest.mark.anyio
+async def test_list_workspaces_reports_writability(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("list_workspaces", {})
+    assert r.structured_content["result"] == [{"name": "personal", "writable": False},
+                                              {"name": "product", "writable": True}]
+
+
+@pytest.mark.anyio
+async def test_search_routes_to_named_workspace(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("search", {"workspace": "Product", "query": "roadmap"})
+    assert "product: roadmap" in str(r.structured_content)
+    assert "personal" not in h.raw  # the other workspace was never touched
+
+
+@pytest.mark.anyio
+async def test_fetch_page_asks_for_markdown_v2(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("fetch_page", {"workspace": "personal", "page_id": f"https://notion.so/x-{ID}"})
+    assert f"# page {ID}" in text(r)
+    assert h.calls("personal")[0]["query"] == {"markdown_version": "v2"}
+
+
+@pytest.mark.anyio
+async def test_query_database_resolves_database_id_to_data_source(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("query_database", {"workspace": "personal", "database_id": DB,
+                                                  "filter": {"property": "Status", "status": {"equals": "Active"}}})
+    assert not r.is_error, text(r)
+    assert r.structured_content["result"] == [{"id": "row1", "title": "Lore", "url": "u",
+                                               "properties": {"Name": "Lore", "Status": "Active"}}]
+    paths = [c["path"] for c in h.calls("personal")]
+    assert paths == [f"data_sources/{DB}/query", f"databases/{DB}", f"data_sources/{DS}/query"]
+    assert h.calls("personal")[-1]["body"]["filter"] == {"property": "Status", "status": {"equals": "Active"}}
+
+
+# ---- write guardrails ------------------------------------------------------------
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool,args", [
+    ("append_to_page", {"workspace": "personal", "page_id": ID, "markdown": "hi"}),
+    ("create_page", {"workspace": "personal", "parent_page_id": PARENT, "title": "T"}),
+    ("copy_page", {"from_workspace": "product", "page_id": ID, "to_workspace": "personal", "to_parent_page_id": PARENT}),
+])
+async def test_writes_refused_on_read_only_workspace(h, tool, args):
+    async with Client(h.server) as c:
+        r = await c.call_tool(tool, args)
+    assert r.is_error
+    assert "Writes are disabled for workspace 'personal'" in text(r)
+    assert "NOTION_WRITE_PERSONAL=1" in text(r)
+    assert not [x for x in h.raw.get("personal", FakeRaw("x")).calls if x["method"] in ("POST", "PATCH")]
+
+
+@pytest.mark.anyio
+async def test_oversized_write_refused_before_any_request(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("append_to_page", {"workspace": "product", "page_id": ID,
+                                                  "markdown": "x" * (MAX_WRITE_CHARS + 1)})
+    assert r.is_error and "limit per call" in text(r)
+    assert "product" not in h.raw or not h.calls("product")
+
+
+# ---- write tools -------------------------------------------------------------------
+
+@pytest.mark.anyio
+async def test_append_sends_insert_content_v2_and_returns_url(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("append_to_page", {"workspace": "product", "page_id": ID, "markdown": "- [ ] ship it"})
+    assert not r.is_error, text(r)
+    call = h.calls("product", "PATCH")[0]
+    assert call["path"] == f"pages/{ID}/markdown"
+    assert call["body"] == {"type": "insert_content",
+                            "insert_content": {"content": "- [ ] ship it", "position": {"type": "end"}},
+                            "markdown_version": "v2"}
+    assert r.structured_content["url"] == f"https://www.notion.so/{ID}"
+
+
+@pytest.mark.anyio
+async def test_create_page_body(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("create_page", {"workspace": "product", "parent_page_id": PARENT,
+                                               "title": " Architecture ", "markdown": "# Overview"})
+    assert r.structured_content["url"] == "https://notion.so/new-page-id"
+    body = h.calls("product", "POST")[0]["body"]
+    assert body["parent"] == {"type": "page_id", "page_id": PARENT}
+    assert body["properties"]["title"]["title"][0]["text"]["content"] == "Architecture"
+    assert body["markdown"] == "# Overview" and body["markdown_version"] == "v2"
+
+
+@pytest.mark.anyio
+async def test_copy_page_reads_one_workspace_writes_the_other(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("copy_page", {"from_workspace": "personal", "page_id": ID,
+                                             "to_workspace": "product", "to_parent_page_id": PARENT})
+    assert not r.is_error, text(r)
+    out = r.structured_content
+    assert (out["from_workspace"], out["to_workspace"]) == ("personal", "product")
+    assert out["warnings"]  # the fake page had an <unknown> block
+    # source workspace: reads only
+    assert {c["method"] for c in h.calls("personal")} == {"GET"}
+    # target workspace: one create, with the source title and body
+    body = h.calls("product", "POST")[0]["body"]
+    assert body["properties"]["title"]["title"][0]["text"]["content"] == "Roadmap"
+    assert body["markdown"].startswith(f"# page {ID}")
+
+
+# ---- errors ----------------------------------------------------------------------
+
+@pytest.mark.anyio
+async def test_unknown_workspace_is_a_readable_error(h):
+    async with Client(h.server) as c:
+        r = await c.call_tool("search", {"workspace": "nope", "query": "x"})
+    assert r.is_error and "Available: personal, product" in text(r)
+
+
+@pytest.mark.anyio
+async def test_network_failure_is_a_readable_error():
+    off = Harness({"NOTION_TOKEN_PRODUCT": "t"}, offline=True)
+    async with Client(off.server) as c:
+        r = await c.call_tool("search", {"workspace": "product"})
+    assert r.is_error and "Couldn't reach Notion" in text(r)

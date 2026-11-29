@@ -37,11 +37,24 @@
   to search without a title filter. Found in the first live test, after the offline
   tests had all passed, because the fake client didn't behave like Notion.
   ([Notion API reference](https://developers.notion.com/reference/post-search))
+- **The Python SDK silently drops fields it doesn't know.** `notion-client` 3.1 filters
+  request bodies through an allow-list, and `markdown_version` isn't on it for the
+  markdown endpoints. Notion defaults reads to `v1` (deprecated) and recommends `v2`
+  for writes, so a copy tool would read one dialect and write another. Fix: send
+  those requests through `client.request(...)` directly, `v2` on both sides.
+  ([Notion: retrieve page markdown](https://developers.notion.com/reference/retrieve-page-markdown),
+  [update page markdown](https://developers.notion.com/reference/update-page-markdown))
+- **Databases vs data sources.** Since API 2025-09-03, rows live in *data sources*
+  inside a database. Search returns data-source IDs; a URL copied from Notion holds the
+  database ID. `query_database` tries one, then resolves the other.
+- **Mutation-test your guardrails.** All tests passed first try, which is suspicious.
+  Deliberately disabling the write check made 3 tests fail; good, they're real.
 - **Page IDs come in many shapes** (bare hex, dashed UUID, URL with slug and
   `?pvs=`). `normalize_page_id` accepts all of them, and it has tests.
 
 ## Next
 
-- Write tools: `create_page`, `append_to_page` (with `destructive_hint` annotations)
+- ~~Write tools~~ done: `append_to_page`, `create_page`, `copy_page`, opt-in per workspace
+- Destructive tools (`replace_page_content`, `move_page`) behind a second, stronger flag
 - Streamable HTTP + Docker + OAuth for a remote version on my VPS
 - Publish: PyPI package, README demo, post
