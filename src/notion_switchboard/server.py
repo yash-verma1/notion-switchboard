@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from notion_client.errors import APIResponseError, RequestTimeoutError
 
-from .notion import Switchboard, UnknownWorkspaceError, normalize_page_id, summarize
+from .notion import Switchboard, UnknownWorkspaceError, normalize_page_id, search_params, summarize
 
 log = logging.getLogger("notion_switchboard")
 
@@ -73,17 +73,17 @@ def build_server(board: Switchboard) -> MCPServer:
         return board.names
 
     @mcp.tool(annotations=READ_ONLY)
-    async def search(workspace: str, query: str, limit: int = 10) -> list[SearchHit]:
+    async def search(workspace: str, query: str = "", limit: int = 10) -> list[SearchHit]:
         """Search page and database titles in one Notion workspace.
 
         Args:
             workspace: A name from list_workspaces, e.g. "personal".
-            query: Words to match against titles. Use "" to list recently edited items.
+            query: Words to match against titles. Leave it out to list recently edited items.
             limit: Max results, 1-50.
         """
         client = _client(board, workspace)
         try:
-            resp = await client.search(query=query, page_size=max(1, min(limit, 50)))
+            resp = await client.search(**search_params(query, limit))
         except Exception as exc:
             raise _notion_error(exc, workspace) from exc
         return [summarize(r) for r in resp.get("results", [])]

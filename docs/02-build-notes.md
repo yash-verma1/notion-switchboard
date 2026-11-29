@@ -32,6 +32,11 @@
   network failure are all mapped to `ToolError` with a message the model can act on.
 - **Stdio clients don't inherit your whole environment.** When testing with an MCP
   client that spawns the server, pass the env vars it needs explicitly.
+- **An empty search query must be omitted, not sent as `""`.** My first version sent
+  `query=""` to list everything and got `[]` back. Notion's docs say to *omit* `query`
+  to search without a title filter. Found in the first live test, after the offline
+  tests had all passed, because the fake client didn't behave like Notion.
+  ([Notion API reference](https://developers.notion.com/reference/post-search))
 - **Page IDs come in many shapes** (bare hex, dashed UUID, URL with slug and
   `?pvs=`). `normalize_page_id` accepts all of them, and it has tests.
 

@@ -6,7 +6,7 @@ import pytest
 from mcp import Client
 
 from notion_switchboard.config import load_workspaces
-from notion_switchboard.notion import Switchboard, normalize_page_id, title_of
+from notion_switchboard.notion import Switchboard, normalize_page_id, search_params, title_of
 from notion_switchboard.server import build_server
 
 ID = "421aa6dc94e4814a977ed444649be956"
@@ -22,7 +22,7 @@ class FakeNotion:
         self.workspace = workspace
         self.pages = FakePages()
 
-    async def search(self, query: str, page_size: int):
+    async def search(self, page_size: int, query: str = "<none>", sort=None):
         return {
             "results": [
                 {
@@ -91,7 +91,7 @@ async def test_network_failure_is_a_readable_error():
     import httpx
 
     class Offline(FakeNotion):
-        async def search(self, query: str, page_size: int):
+        async def search(self, **kwargs):
             raise httpx.ConnectError("no route")
 
     ws = load_workspaces({"NOTION_TOKEN_PRODUCT": "t"})
@@ -99,3 +99,27 @@ async def test_network_failure_is_a_readable_error():
     async with Client(srv) as client:
         result = await client.call_tool("search", {"workspace": "product", "query": "x"})
         assert result.is_error and "Couldn't reach Notion" in result.content[0].text
+
+
+def test_empty_query_is_omitted_not_sent_blank():
+    # Regression: query="" returned [] from Notion. Omitting it lists everything.
+    assert "query" not in search_params("", 10)
+    assert "query" not in search_params("   ", 10)
+    assert search_params("", 10)["sort"]["timestamp"] == "last_edited_time"
+    assert search_params(" roadmap ", 99) == {"page_size": 50, "query": "roadmap"}
+
+
+def test_literal_quotes_count_as_empty():
+    # Regression: the MCP Inspector sent the two characters "" (seen in its protocol log).
+    assert "query" not in search_params('""', 10)
+    assert "query" not in search_params("''", 10)
+    assert search_params('"roadmap"', 10)["query"] == "roadmap"
+
+
+@pytest.mark.anyio
+async def test_query_is_optional(server):
+    async with Client(server) as client:
+        tool = next(t for t in (await client.list_tools()).tools if t.name == "search")
+        assert tool.input_schema["required"] == ["workspace"]
+        result = await client.call_tool("search", {"workspace": "product"})
+        assert not result.is_error

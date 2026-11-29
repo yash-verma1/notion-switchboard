@@ -91,3 +91,21 @@ def normalize_page_id(value: str) -> str:
     last = value.strip().split("?")[0].split("#")[0].rstrip("/").split("/")[-1]
     match = _HEX_ID.search(last.replace("-", ""))
     return match.group(1).lower() if match else value.strip()
+
+
+def search_params(query: str, limit: int) -> dict[str, Any]:
+    """Build the body for POST /v1/search.
+
+    An empty `query` must be OMITTED, not sent as "": Notion treats "" as a title
+    filter that matches nothing. Omitted = "no title filter", so we get everything
+    the token can see, newest first.
+    """
+    params: dict[str, Any] = {"page_size": max(1, min(limit, 50))}
+    # Clients (and models) sometimes send a literal `""` meaning "empty".
+    # Strip whitespace and wrapping quotes so that still means "no filter".
+    cleaned = query.strip().strip("\"'").strip()
+    if cleaned:
+        params["query"] = cleaned
+    else:
+        params["sort"] = {"direction": "descending", "timestamp": "last_edited_time"}
+    return params
